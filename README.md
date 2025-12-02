@@ -15,8 +15,7 @@ Mesh-Learner is a framework natively compatible with traditional rasterization p
   cd build && cmake .. && make -j
 ```
 ## 4. dataset
-
-I will upload as soon as possible
+https://figshare.com/s/3a1898c06b8c99b88cc8
 
 ## 5. Acknowledgement
 This project is relied on the following open-source projects:
