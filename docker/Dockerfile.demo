@@ -1,0 +1,62 @@
+#### Headless GPU demo image for Mesh-Learner (IROS 2025, "Mesh-Learner: Texturing Mesh with Spherical Harmonics").
+####
+#### Based on the authors' prebuilt development image `alexwanwan/mesh_learner` (Docker Hub, the image the
+#### README tells you to use; ~13.6 GB compressed / 24.4 GB on disk: Ubuntu 24.04, CUDA 12.6.3 devel + cudagl,
+#### libtorch 2.7.1+cu126 in /root/libtorch, tensorboard.cpp built with Bazel in /root/tensorboardCpp,
+#### Pangolin, oneTBB, OpenCV, GLEW, glm, CMake 3.26). The repository has no Dockerfile of its own and its
+#### CMakeLists.txt hard-codes those /root paths, so this layer only copies the checkout, builds it
+#### (`cmake` + `make -j3`) and adds a self-terminating demo on a synthetic scene.
+####
+#### Build (from the repository root):
+####   docker build -f docker/Dockerfile.demo -t mesh_learner:demo .
+####
+#### Run the demo (needs an NVIDIA GPU, CUDA and headless EGL; ~3 min on an RTX 3090):
+####   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all --name mesh_learner_demo mesh_learner:demo
+#### It generates a textured room mesh plus 80 train / 10 test ray-traced views (docker/make_synthetic_scene.py),
+#### fits the per-triangle spherical-harmonic textures with the upstream `build/render` binary, renders the
+#### held-out views every DEMO_TEST_INTERVAL poses and prints their PSNR, then `[demo] RESULT: PASS|FAIL`.
+#### Options (environment variables, see docker/run_demo.py): DEMO_STEPS (1000), DEMO_PER_POSE (20), DEMO_TEST_INTERVAL (100),
+#### DEMO_TRAIN (80), DEMO_TEST (10), DEMO_TIMEOUT (1800 s), DEMO_MIN_PSNR (25 dB), OUT_DIR (temp dir).
+#### Keep the outputs (rendered test views, tensorboard events, copy of the config):
+####   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all -e OUT_DIR=/out \
+####     -v "$PWD/out:/out" --user "$(id -u):$(id -g)" mesh_learner:demo
+####
+#### Own data (e.g. the authors' dataset, https://figshare.com/s/3a1898c06b8c99b88cc8): mount it, write a
+#### config/ tree as in the repository (configFile.json -> algo/camera json) into a work directory and run
+####   docker run --rm -it --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all -v <data>:<data> -v <work>:/work \
+####     -w /work mesh_learner:demo /opt/Mesh-Learner/build/render
+ARG BASE_IMAGE=alexwanwan/mesh_learner@sha256:12268c568492c0a5da9572cdadd56c35bcdede43539b89a5a1e6d3338a02cf97
+FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Python helpers for the synthetic scene and the PSNR check (system Python 3.12 of Ubuntu 24.04).
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-numpy python3-opencv && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY . /opt/Mesh-Learner
+WORKDIR /opt/Mesh-Learner
+
+# GPU architecture(s) to compile for (86 = RTX 30xx; e.g. --build-arg CUDA_ARCH="75;86;89"
+# --build-arg TORCH_CUDA_ARCH_LIST="7.5;8.6;8.9"). Without a GPU at build time libtorch's CMake falls back to a
+# list that includes sm_50, where cuCollections' atomicCAS_system/atomicCAS_block do not exist.
+ARG CUDA_ARCH=86
+ARG TORCH_CUDA_ARCH_LIST=8.6
+# Eigen 3.4 and OpenCV 4.10 come from the Anaconda base env in /root/anaconda3 (activated only by .bashrc
+# in the base image), so it is passed as CMAKE_PREFIX_PATH.
+# CMakeLists.txt looks for cuco in ./build/third_party/cuCollections, so the build directory must be ./build.
+RUN export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" && rm -rf build && mkdir build && cd build && \
+    cmake .. -DCMAKE_PREFIX_PATH=/root/anaconda3 -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" && \
+    make -j3 render && \
+    test -x /opt/Mesh-Learner/build/render
+
+# The binary links libraries that live under /root (libtorch, tensorboard.cpp, Anaconda OpenCV); they are
+# world-readable already, only /root itself (mode 700) blocks an unprivileged user.
+RUN chmod a+rx /root && \
+    useradd -m -u 1000 -s /bin/bash learner 2>/dev/null || useradd -m -s /bin/bash learner
+
+ENV MESH_LEARNER_BIN=/opt/Mesh-Learner/build/render
+USER learner
+WORKDIR /home/learner
+CMD ["python3", "/opt/Mesh-Learner/docker/run_demo.py"]
